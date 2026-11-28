@@ -2,6 +2,8 @@ import { DEFAULT_CONNECTION_CONFIG } from '../Defaults'
 import type { UserFacingSocketConfig } from '../Types'
 import { makeCommunitiesSocket } from './communities'
 import { makeExtraHelpers } from './extras'
+import { makeGroupStatusHelpers } from './group-status'
+import { makeUsernameHelpers } from './usernames'
 
 // export the last socket layer
 const makeWASocket = (config: UserFacingSocketConfig) => {
@@ -11,7 +13,12 @@ const makeWASocket = (config: UserFacingSocketConfig) => {
 	}
 
 	const sock = makeCommunitiesSocket(newConfig)
-	return Object.assign(sock, makeExtraHelpers(sock, newConfig.logger))
+	return Object.assign(
+		sock,
+		makeExtraHelpers(sock, newConfig.logger),
+		makeUsernameHelpers(sock),
+		makeGroupStatusHelpers(sock, newConfig.logger)
+	)
 }
 
 export default makeWASocket
