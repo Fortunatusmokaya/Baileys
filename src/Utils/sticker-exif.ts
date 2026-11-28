@@ -117,7 +117,7 @@ export const readStickerExif = (webp: Buffer): StickerExifOptions | undefined =>
 	if (!Buffer.isBuffer(webp) || webp.length < 20 || webp.toString('latin1', 8, 12) !== 'WEBP') return undefined
 	const exif = readChunks(webp).find(chunk => chunk.id === 'EXIF')?.data
 	if (!exif) return undefined
-	const start = exif.indexOf('{')
+	const start = exif.indexOf('{', 22)
 	if (start < 0) return undefined
 	try {
 		const json = JSON.parse(exif.subarray(start).toString('utf-8'))
