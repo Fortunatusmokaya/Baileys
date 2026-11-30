@@ -43,8 +43,17 @@ export const makeThemeHelpers = (sock: BaseSock, logger: SocketConfig['logger'])
 
 	return {
 		/** a built-in theme name (see CHAT_THEMES) or a full chatThemeSetting object */
-		setChatTheme: (jid: string, theme: string | object, options: RelayOptions = {}) =>
-			send(jid, typeof theme === 'string' ? { colorSchemeId: theme } : theme, options),
+		setChatTheme: (jid: string, theme: string | object, options: RelayOptions & { doodle?: boolean } = {}) => {
+            const { doodle, ...relayOptions } = options
+            // a preset name is sent the way the real app sends it: the id plus a wallpaper kind
+            return send(
+                jid,
+                typeof theme === 'string'
+                    ? { colorSchemeId: theme, defaultWallpaper: { isDoodleEnabled: doodle ?? false } }
+                    : theme,
+                relayOptions
+            )
+        },
 
 		/** solid background colour, light and dark mode separately */
 		setChatThemeColor: (jid: string, color: ChatThemeColorOptions = {}, options: RelayOptions = {}) =>

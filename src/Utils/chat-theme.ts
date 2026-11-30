@@ -2,6 +2,7 @@ import { proto } from '../../WAProto/index.js'
 
 export const CHAT_THEMES = [
 	'Default-Blue@Minimal',
+	'Default-Mono@Minimal',
 	'Default-Blue@Tonal@Minimal',
 	'Emerald@Minimal',
 	'Emerald@Tonal@Minimal',
