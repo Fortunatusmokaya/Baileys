@@ -8,6 +8,7 @@
  * @author ShellTear
  */
 import { appendFileSync } from "node:fs";
+import dgram from "node:dgram";
 import { defaultResourceManager } from "./resource-manager.mjs";
 import { voipDiagnostics } from "./diagnostics.mjs";
 const RELAY_PROTO_UDP = 0;
@@ -21,6 +22,11 @@ const DEFAULT_MAX_BUFFERED_PACKETS = 500;
 const RELAY_PACKET_LOG_PATH = process.env.CALL_DUMP_RELAY_PACKETS_PATH ?? "";
 const DISABLE_IPV6 = process.env.CALL_DISABLE_IPV6 !== "0";
 const RELAY_PORT_MODE = process.env.CALL_RELAY_PORT_MODE === "web" ? "web" : "original";
+// auto: WebRTC datachannel when an auth token is present, raw UDP when the
+// server issued a native-style allocation with no auth token (e.g. sessions
+// paired as Android platform). Force with CALL_RELAY_TRANSPORT=udp|webrtc.
+const RELAY_TRANSPORT_MODE = ["udp", "webrtc"].includes(process.env.CALL_RELAY_TRANSPORT)
+    ? process.env.CALL_RELAY_TRANSPORT : "auto";
 const USE_ORIGINAL_RELAY_PORTS = RELAY_PORT_MODE !== "web";
 const RELAY_DTLS_FINGERPRINT = "F9:CA:0C:98:A3:CC:71:D6:42:CE:5A:E2:53:D2:15:20:D3:1B:BA:D8:57:A4:F0:AF:BE:0B:FB:F3:6B:0C:A0:68";
 const getConnectionIdentifier = (ip, port) => ip.includes(":") ? `[${ip}]:${port}` : `${ip}:${port}`;
@@ -579,7 +585,8 @@ export class RelayRtcTransport {
     #ensureConnectionWithAuth = (info) => {
         const connection = this.#connections.get(info.id);
         if (connection && info.authToken && !connection.usedAuthToken &&
-            (connection.state === "connecting" || connection.state === "failed")) {
+            (connection.state === "connecting" || connection.state === "failed" ||
+             (connection.state === "open" && connection.udpSocket))) {
             voipDiagnostics.log({
                 level: "info",
                 component: "RelayTransport",
@@ -618,7 +625,7 @@ export class RelayRtcTransport {
         }
         const connection = this.#getOrCreateConnection(info);
         const arrayBuffer = toArrayBuffer(packet);
-        if (classifyRelayPacket(arrayBuffer) === "stun_alloc" &&
+        if (!connection.udpSocket && classifyRelayPacket(arrayBuffer) === "stun_alloc" &&
             connection.state === "open" &&
             connection.sentMedia &&
             Date.now() - connection.lastRxPacketTime > ICE_RESTART_IDLE_THRESHOLD_MS) {
@@ -628,7 +635,8 @@ export class RelayRtcTransport {
             void this.#restartIce(connection);
             return packet.byteLength;
         }
-        if (connection.state === "open" && connection.dataChannel?.readyState === "open") {
+        if (connection.state === "open" &&
+            (connection.udpSocket || connection.dataChannel?.readyState === "open")) {
             if (!this.#sendBufferedPacket(connection, arrayBuffer)) {
                 connection.stats.droppedPackets += 1;
             }
@@ -658,7 +666,7 @@ export class RelayRtcTransport {
             return existing;
         }
         const created = {
-            info, state: "none", peerConnection: null, dataChannel: null,
+            info, state: "none", peerConnection: null, dataChannel: null, udpSocket: null,
             iceCandidate: null, packetBuffer: [], bufferedBytes: 0,
             maxBufferedBytes: this.maxBufferedBytes,
             maxBufferedPackets: this.maxBufferedPackets,
@@ -683,7 +691,7 @@ export class RelayRtcTransport {
         };
         const created = {
             info: placeholderInfo, state: "none", peerConnection: null,
-            dataChannel: null, iceCandidate: null, packetBuffer: [],
+            dataChannel: null, udpSocket: null, iceCandidate: null, packetBuffer: [],
             bufferedBytes: 0,
             maxBufferedBytes: this.maxBufferedBytes,
             maxBufferedPackets: this.maxBufferedPackets,
@@ -717,6 +725,12 @@ export class RelayRtcTransport {
         }
     };
     #connect = async (connection) => {
+        const useUdp = RELAY_TRANSPORT_MODE === "udp" ||
+            (RELAY_TRANSPORT_MODE === "auto" && !connection.info.authToken);
+        if (useUdp) {
+            this.#connectUdp(connection);
+            return;
+        }
         const wrtcModule = await this.#loadWrtc();
         const { RTCPeerConnection } = wrtcModule;
         if (typeof RTCPeerConnection !== "function") {
@@ -838,6 +852,57 @@ export class RelayRtcTransport {
             this.#closePeerObjects(connection);
         }
     };
+    // Native-style relay allocation: server issued relay token + key but no
+    // auth token, so there is no ICE ufrag for a WebRTC datachannel. Send the
+    // WASM stack's STUN allocate / media packets as raw UDP to the relay
+    // endpoint (3478), the way native clients do.
+    #connectUdp = (connection) => {
+        this.#closePeerObjects(connection);
+        const info = connection.info;
+        const port = info.originalPort || info.port;
+        const socket = dgram.createSocket(info.ip.includes(":") ? "udp6" : "udp4");
+        connection.udpSocket = socket;
+        connection.usedAuthToken = false;
+        socket.on("message", (msg) => {
+            if (!connection.hasReceivedFirstPacket) {
+                voipDiagnostics.log({
+                    level: "info",
+                    component: "RelayTransport",
+                    event: "udp_relay_first_rx",
+                    direction: "incoming",
+                    callId: this.callId,
+                    data: { id: info.id, size: msg.byteLength, kind: classifyRelayPacket(msg) }
+                });
+            }
+            this.#handleIncomingPacket(connection, msg);
+        });
+        socket.on("error", (err) => {
+            voipDiagnostics.log({
+                level: "warn",
+                component: "RelayTransport",
+                event: "udp_relay_error",
+                direction: "internal",
+                callId: this.callId,
+                data: { id: info.id, error: err?.message || String(err) }
+            });
+            if (connection.state !== "closed")
+                connection.state = "failed";
+        });
+        socket.bind(0, () => {
+            if (connection.state === "closed" || connection.udpSocket !== socket)
+                return;
+            connection.state = "open";
+            voipDiagnostics.log({
+                level: "info",
+                component: "RelayTransport",
+                event: "udp_relay_open",
+                direction: "internal",
+                callId: this.callId,
+                data: { id: info.id, ip: info.ip, port }
+            });
+            this.#flushBufferedPackets(connection);
+        });
+    };
     #restartIce = async (connection) => {
         if (connection.isReconnecting || !connection.hasNonStunPacketSent)
             return;
@@ -917,7 +982,7 @@ export class RelayRtcTransport {
     };
     #flushBufferedPackets = (connection) => {
         while (connection.state === "open" &&
-            connection.dataChannel?.readyState === "open" &&
+            (connection.udpSocket || connection.dataChannel?.readyState === "open") &&
             connection.packetBuffer.length > 0) {
             const packet = shiftPacket(connection);
             if (!packet)
@@ -930,7 +995,13 @@ export class RelayRtcTransport {
     };
     #sendBufferedPacket = (connection, packet) => {
         try {
-            connection.dataChannel?.send(packet);
+            if (connection.udpSocket) {
+                const port = connection.info.originalPort || connection.info.port;
+                connection.udpSocket.send(Buffer.from(new Uint8Array(packet)), port, connection.info.ip);
+            }
+            else {
+                connection.dataChannel?.send(packet);
+            }
             if (classifyRelayPacket(packet) === "non_stun") {
                 connection.hasNonStunPacketSent = true;
                 connection.sentMedia = true;
@@ -1026,8 +1097,13 @@ export class RelayRtcTransport {
         this.#stopIceRttPolling(connection);
         const oldDc = connection.dataChannel;
         const oldPc = connection.peerConnection;
+        const oldUdp = connection.udpSocket;
         connection.dataChannel = null;
         connection.peerConnection = null;
+        connection.udpSocket = null;
+        if (oldUdp) {
+            try { oldUdp.close(); } catch { }
+        }
         if (oldDc) {
             oldDc.onopen = null;
             oldDc.onclose = null;
