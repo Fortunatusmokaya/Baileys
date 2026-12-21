@@ -81,23 +81,86 @@ const extractOfferIceCredentials = (sdp) => {
         pwd: pwdMatch ? pwdMatch[1].trim() : "baileysRelayDefaultPassword2024",
     };
 };
-const formatIceCredential = (val, fallback, minLen = 4) => {
-    if (!val) return fallback;
-    let str;
-    if (Buffer.isBuffer(val)) {
-        str = val.toString("base64");
-    } else if (val instanceof Uint8Array) {
-        str = Buffer.from(val).toString("base64");
-    } else {
-        str = String(val).trim();
-    }
-    str = str.replace(/[^a-zA-Z0-9+/=_-]/g, "");
-    return str.length >= minLen ? str : fallback;
+// Relay credentials arrive from the WASM relay-list JSON in several shapes:
+// base64 strings, raw byte arrays (auth_token ~70 bytes, relay token
+// 192-195 bytes), or {type:"Buffer",data:[...]}. Byte arrays must be
+// base64-encoded, not String()-ified: String([1,2,...]) yields decimal
+// digits, and a 195-byte relay token base64s to 260 chars, which exceeds
+// the 256-char ICE ufrag limit and makes setRemoteDescription throw
+// "ICE ufrag must be between 4 and 256 characters long".
+const credentialBytes = (val) => {
+    if (Buffer.isBuffer(val))
+        return val;
+    if (val instanceof Uint8Array)
+        return Buffer.from(val);
+    if (Array.isArray(val) && val.every((n) => Number.isInteger(n) && n >= 0 && n <= 255))
+        return Buffer.from(val);
+    if (val && typeof val === "object" && Array.isArray(val.data))
+        return credentialBytes(val.data);
+    return null;
 };
-const replaceIceCredentials = (sdp, ufrag, pwd) => {
+const credentialToString = (val) => {
+    if (val == null)
+        return "";
+    const bytes = credentialBytes(val);
+    if (bytes)
+        return bytes.toString("base64");
+    if (typeof val === "string")
+        return val.trim();
+    if (typeof val === "number" || typeof val === "bigint")
+        return String(val);
+    return "";
+};
+// Safe shape description for diagnostics: types/lengths/char classes only,
+// never credential values.
+const describeCredential = (val) => {
+    if (val == null)
+        return "null";
+    const bytes = credentialBytes(val);
+    const str = credentialToString(val);
+    const type = Array.isArray(val) ? "array" : typeof val;
+    const fmtLen = str.replace(/[^a-zA-Z0-9+/=_-]/g, "").length;
+    return `${type}:bytes=${bytes ? bytes.length : "-"},raw=${typeof val === "string" ? val.length : "-"},fmt=${fmtLen},pad=${str.includes("=") ? 1 : 0},urlsafe=${/[-_]/.test(str) ? 1 : 0}`;
+};
+const formatIceCredential = (val, fallback, minLen = 4, maxLen = 256) => {
+    const str = credentialToString(val).replace(/[^a-zA-Z0-9+/=_-]/g, "");
+    return str.length >= minLen && str.length <= maxLen ? str : fallback;
+};
+const loggedCredentialShapes = new Set();
+const replaceIceCredentials = (sdp, ufrag, pwd, relayId = "") => {
     const offerCreds = extractOfferIceCredentials(sdp);
-    const safeUfrag = formatIceCredential(ufrag, offerCreds.ufrag, 4);
-    const safePwd = formatIceCredential(pwd, offerCreds.pwd, 22);
+    // Prefer the auth token (base64 ~96 chars); fall back to the relay token
+    // only if it fits the ICE ufrag length limit.
+    const ufragCandidates = Array.isArray(ufrag) ? ufrag : [ufrag];
+    let safeUfrag = offerCreds.ufrag;
+    let chosenCandidate = -1;
+    for (let i = 0; i < ufragCandidates.length; i++) {
+        const formatted = formatIceCredential(ufragCandidates[i], null, 4, 256);
+        if (formatted) {
+            safeUfrag = formatted;
+            chosenCandidate = i;
+            break;
+        }
+    }
+    const safePwd = formatIceCredential(pwd, offerCreds.pwd, 22, 256);
+    const shapeKey = `${relayId}|${ufragCandidates.map((c) => JSON.stringify(describeCredential(c))).join("|")}|${JSON.stringify(describeCredential(pwd))}|${chosenCandidate}`;
+    if (!loggedCredentialShapes.has(shapeKey)) {
+        loggedCredentialShapes.add(shapeKey);
+        voipDiagnostics.log({
+            level: "info",
+            component: "RelayTransport",
+            event: "relay_credential_shape",
+            direction: "internal",
+            data: {
+                id: relayId,
+                ufragShapes: ufragCandidates.map(describeCredential).join(" | "),
+                pickedIndex: chosenCandidate,
+                ufragLength: safeUfrag.length,
+                passShape: describeCredential(pwd),
+                pwdLength: safePwd.length,
+            }
+        });
+    }
     let result = sdp;
     if (/a=ice-ufrag:[^\r\n]+/g.test(result)) {
         result = result.replace(/a=ice-ufrag:[^\r\n]+/g, `a=ice-ufrag:${safeUfrag}`);
@@ -122,7 +185,7 @@ const appendRelayCandidate = (sdp, ip, port) => {
 const buildRemoteRelayAnswer = (offerSdp, info) => {
     const setupLine = info.enableEdgerayDtlsActiveMode ? "a=setup:active" : "a=setup:passive";
     let answerSdp = offerSdp.replace(/a=setup:actpass/g, setupLine);
-    answerSdp = replaceIceCredentials(answerSdp, info.authToken ?? info.token, info.key);
+    answerSdp = replaceIceCredentials(answerSdp, [info.authToken, info.token], info.key, info.id ?? `${info.ip}:${info.port}`);
     answerSdp = replaceDtlsFingerprint(answerSdp, "sha-256", RELAY_DTLS_FINGERPRINT);
     answerSdp = answerSdp.replace(/a=ice-options:[^\r\n]+\r\n/g, "");
     answerSdp = answerSdp.replace(/a=max-message-size:[^\r\n]+/g, "a=max-message-size:1200");
@@ -197,15 +260,42 @@ export class RelayRtcTransport {
     }
     updateRelayList = (update) => {
         if (!update || typeof update !== "object") return;
+        // Tolerate camelCase variants of the WASM relay-list JSON fields.
+        update = {
+            ...update,
+            relay_tokens: update.relay_tokens ?? update.relayTokens,
+            auth_tokens: update.auth_tokens ?? update.authTokens,
+            relay_key: update.relay_key ?? update.relayKey,
+            enable_edgeray_dtls_active_mode: update.enable_edgeray_dtls_active_mode ?? update.enableEdgerayDtlsActiveMode,
+        };
+        const listShape = `${Object.keys(update).sort().join(",")}|relays=${update.relays?.length ?? "-"}|relayTokens=${update.relay_tokens?.length ?? "-"}|authTokens=${update.auth_tokens?.length ?? "-"}|relayKeys=${update.relays?.[0] ? Object.keys(update.relays[0]).sort().join(",") : "-"}`;
+        if (!loggedCredentialShapes.has(listShape)) {
+            loggedCredentialShapes.add(listShape);
+            voipDiagnostics.log({
+                level: "info",
+                component: "RelayTransport",
+                event: "relay_list_shape",
+                direction: "internal",
+                callId: this.callId,
+                data: { shape: listShape }
+            });
+        }
         if (Array.isArray(update.relays) && update.relays.length > 0) {
             const nextInfoById = new Map();
-            for (const relay of update.relays) {
+            for (let relay of update.relays) {
+                relay = {
+                    ...relay,
+                    relay_id: relay.relay_id ?? relay.relayId,
+                    relay_name: relay.relay_name ?? relay.relayName,
+                    token_id: relay.token_id ?? relay.tokenId,
+                    auth_token_id: relay.auth_token_id ?? relay.authTokenId,
+                };
                 if (relay.token_id == null || relay.token_id < 0 ||
                     relay.token_id >= (update.relay_tokens ?? []).length) {
                     continue;
                 }
                 const authToken = update.auth_tokens && relay.auth_token_id != null && relay.auth_token_id >= 0
-                    ? update.auth_tokens[relay.auth_token_id]
+                    ? update.auth_tokens[relay.auth_token_id] ?? (update.auth_tokens.length === 1 ? update.auth_tokens[0] : undefined)
                     : undefined;
                 for (const address of relay.addresses ?? []) {
                     if (address.protocol !== RELAY_PROTO_UDP)
@@ -221,7 +311,9 @@ export class RelayRtcTransport {
                             originalPort: address.port,
                             isIPv6: false,
                             token: update.relay_tokens[relay.token_id],
+                            tokenId: relay.token_id,
                             authToken,
+                            authTokenId: relay.auth_token_id,
                             key: update.relay_key,
                             name: relay.relay_name,
                             enableEdgerayDtlsActiveMode: update.enable_edgeray_dtls_active_mode === true,
@@ -242,7 +334,9 @@ export class RelayRtcTransport {
                             originalPort: address.port_v6,
                             isIPv6: true,
                             token: update.relay_tokens[relay.token_id],
+                            tokenId: relay.token_id,
                             authToken,
+                            authTokenId: relay.auth_token_id,
                             key: update.relay_key,
                             name: relay.relay_name,
                             enableEdgerayDtlsActiveMode: update.enable_edgeray_dtls_active_mode === true,
@@ -275,9 +369,10 @@ export class RelayRtcTransport {
         const activeMode = update.enable_edgeray_dtls_active_mode === true;
 
         for (const info of this.#relayInfoById.values()) {
-            const idx = info.relayId ?? 0;
+            const idx = info.tokenId ?? info.relayId ?? 0;
             if (tokens[idx]) info.token = tokens[idx];
-            const tokenAuth = authTokens[idx] || (authTokens.length === 1 ? authTokens[0] : undefined);
+            const authIdx = info.authTokenId ?? idx;
+            const tokenAuth = authTokens[authIdx] || (authTokens.length === 1 ? authTokens[0] : undefined);
             if (tokenAuth) info.authToken = tokenAuth;
             if (key) info.key = key;
             if (update.enable_edgeray_dtls_active_mode !== undefined) {
@@ -288,9 +383,10 @@ export class RelayRtcTransport {
         for (const connection of this.#connections.values()) {
             const info = connection.info;
             if (!info) continue;
-            const idx = info.relayId ?? 0;
+            const idx = info.tokenId ?? info.relayId ?? 0;
             if (tokens[idx]) info.token = tokens[idx];
-            const tokenAuth = authTokens[idx] || (authTokens.length === 1 ? authTokens[0] : undefined);
+            const authIdx = info.authTokenId ?? idx;
+            const tokenAuth = authTokens[authIdx] || (authTokens.length === 1 ? authTokens[0] : undefined);
             if (tokenAuth) info.authToken = tokenAuth;
             if (key) info.key = key;
             if (update.enable_edgeray_dtls_active_mode !== undefined) {
@@ -322,8 +418,8 @@ export class RelayRtcTransport {
 
             let token = undefined;
             if (ep.token) {
-                if (Buffer.isBuffer(ep.token) || ep.token instanceof Uint8Array) {
-                    token = ep.token;
+                if (Buffer.isBuffer(ep.token) || ep.token instanceof Uint8Array || Array.isArray(ep.token)) {
+                    token = credentialBytes(ep.token);
                 } else if (typeof ep.token === "string") {
                     try { token = Buffer.from(ep.token, "base64"); } catch { token = Buffer.from(ep.token); }
                 }
@@ -331,8 +427,8 @@ export class RelayRtcTransport {
 
             let authToken = undefined;
             if (ep.authToken) {
-                if (Buffer.isBuffer(ep.authToken) || ep.authToken instanceof Uint8Array) {
-                    authToken = ep.authToken;
+                if (Buffer.isBuffer(ep.authToken) || ep.authToken instanceof Uint8Array || Array.isArray(ep.authToken)) {
+                    authToken = credentialBytes(ep.authToken);
                 } else if (typeof ep.authToken === "string") {
                     try { authToken = Buffer.from(ep.authToken, "base64"); } catch { authToken = Buffer.from(ep.authToken); }
                 }
@@ -340,8 +436,8 @@ export class RelayRtcTransport {
 
             let key = undefined;
             if (ep.key) {
-                if (Buffer.isBuffer(ep.key) || ep.key instanceof Uint8Array) {
-                    key = ep.key;
+                if (Buffer.isBuffer(ep.key) || ep.key instanceof Uint8Array || Array.isArray(ep.key)) {
+                    key = credentialBytes(ep.key);
                 } else if (typeof ep.key === "string") {
                     if (/^[0-9a-fA-F]+$/.test(ep.key) && ep.key.length % 2 === 0 && ep.key.length >= 64) {
                         key = Buffer.from(ep.key, "hex");
