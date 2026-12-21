@@ -107,10 +107,11 @@ export function parseRelayEndpoints(node) {
     if (!node) return { relays, participantJids, uuid };
 
     const relayNodes = [];
-    const scanContainer = (container) => {
-        if (!container || typeof container !== "object") return;
+    const scanContainer = (container, depth = 0) => {
+        if (!container || typeof container !== "object" || depth > 6) return;
         if (container.tag === "relay") {
             relayNodes.push(container);
+            return;
         }
         if (container.tag === "user" && Array.isArray(container.content)) {
             for (const dev of container.content) {
@@ -124,19 +125,7 @@ export function parseRelayEndpoints(node) {
         if (Array.isArray(container.content)) {
             for (const child of container.content) {
                 if (!child || typeof child !== "object") continue;
-                if (child.tag === "relay") {
-                    relayNodes.push(child);
-                } else if (child.tag === "user" && Array.isArray(child.content)) {
-                    for (const dev of child.content) {
-                        const jid = dev?.attrs?.jid;
-                        if (jid && !seenParticipants.has(jid)) {
-                            seenParticipants.add(jid);
-                            participantJids.push(jid);
-                        }
-                    }
-                } else if (child.tag === "offer" && Array.isArray(child.content)) {
-                    scanContainer(child);
-                }
+                scanContainer(child, depth + 1);
             }
         }
     };
@@ -193,6 +182,8 @@ export function parseRelayEndpoints(node) {
                     protocol: rc.attrs?.protocol ? parseInt(rc.attrs.protocol, 10) : 0,
                     c2rRtt: rc.attrs?.c2r_rtt ? parseInt(rc.attrs.c2r_rtt, 10) : undefined,
                     relayName: rc.attrs?.relay_name || "",
+                    tokenId: parseInt(tokenId, 10),
+                    authTokenId: authTokenId === "" ? undefined : parseInt(authTokenId, 10),
                     isFna: rc.attrs?.is_fna === "1",
                     addressBytes: addrBytes
                 });
@@ -1060,14 +1051,24 @@ export class CallManager extends EventEmitter {
     /**
      * Handle an incoming standalone <relay> node to update relay connections.
      */
-    handleRelayNode = (node) => {
-        const callId = node?.attrs?.["call-id"] || node?.attrs?.call_id;
-        const session = callId ? this.calls.get(callId) : null;
+    handleRelayNode = (node, fallbackCallId = "", source = "relay") => {
+        const callId = node?.attrs?.["call-id"] || node?.attrs?.call_id || fallbackCallId;
+        let session = callId ? this.calls.get(callId) : null;
+        if (!session) {
+            const active = [...this.calls.values()].filter(s => !s.ended);
+            if (active.length === 1) session = active[0];
+        }
         const { relays } = parseRelayEndpoints(node);
+        const withAuth = relays.filter(r => r.authToken);
         this.#diag("info", "incoming_relay_node_processed", {
             direction: "incoming",
-            callId,
+            callId: session?.callId || callId,
+            source,
+            nodeTag: node?.tag || "",
             relayCount: relays.length,
+            authTokenCount: withAuth.length,
+            authTokenLengths: [...new Set(withAuth.map(r => r.authToken?.length ?? String(r.authToken).length))],
+            fnaCount: relays.filter(r => r.isFna).length,
             sessionFound: Boolean(session)
         });
         if (session && relays.length > 0) {

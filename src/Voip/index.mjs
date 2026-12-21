@@ -465,6 +465,9 @@ export class VoipClient extends EventEmitter {
         this.#signaling?.setIncomingOfferListener(async (node, peerJid, callId, offerSignalingMsg) => {
             return this.#callManager?.handleIncomingOffer(node, peerJid, offerSignalingMsg);
         });
+        this.#signaling?.setRelayNodeListener((node, callId, source) => {
+            this.#callManager?.handleRelayNode(node, callId, source);
+        });
     };
 
     /** Place an outbound voice call. */

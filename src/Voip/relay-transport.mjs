@@ -353,11 +353,19 @@ export class RelayRtcTransport {
                     this.#closeConnection(id);
             }
             for (const [id, info] of nextInfoById) {
+                const existing = this.#relayInfoById.get(id);
+                if (existing) {
+                    // WASM event-156 omits auth tokens; keep stanza-supplied ones.
+                    if (!info.authToken && existing.authToken) info.authToken = existing.authToken;
+                    if (info.authTokenId == null && existing.authTokenId != null) info.authTokenId = existing.authTokenId;
+                    if (!info.key && existing.key) info.key = existing.key;
+                    if (!info.token && existing.token) info.token = existing.token;
+                }
                 this.#relayInfoById.set(id, info);
             }
             const uniqueInfos = new Set(nextInfoById.values());
             for (const info of uniqueInfos) {
-                void this.#ensureConnection(info);
+                this.#ensureConnectionWithAuth(info);
             }
             return;
         }
@@ -460,7 +468,10 @@ export class RelayRtcTransport {
                 originalPort: ep.port,
                 isIPv6: ep.ip.includes(":"),
                 token,
+                tokenId: ep.tokenId,
                 authToken,
+                authTokenId: ep.authTokenId,
+                isFna: Boolean(ep.isFna),
                 key,
                 name: ep.relayName || `${ep.ip}:${clientPort}`,
                 enableEdgerayDtlsActiveMode: false,
@@ -471,12 +482,41 @@ export class RelayRtcTransport {
             }
         }
         for (const [id, info] of nextInfoById) {
+            const existing = this.#relayInfoById.get(id);
+            if (existing) {
+                if (!info.authToken && existing.authToken) info.authToken = existing.authToken;
+                if (!info.key && existing.key) info.key = existing.key;
+                if (!info.token && existing.token) info.token = existing.token;
+                if (info.tokenId == null && existing.tokenId != null) info.tokenId = existing.tokenId;
+                if (info.authTokenId == null && existing.authTokenId != null) info.authTokenId = existing.authTokenId;
+            }
             this.#relayInfoById.set(id, info);
         }
         const uniqueInfos = new Set(nextInfoById.values());
         for (const info of uniqueInfos) {
-            void this.#ensureConnection(info);
+            this.#ensureConnectionWithAuth(info);
         }
+    };
+    // If a relay connection was started without an auth token (fallback ufrag,
+    // which WhatsApp relays silently ignore) and one has now arrived, restart
+    // that connection so ICE uses the real ufrag.
+    #ensureConnectionWithAuth = (info) => {
+        const connection = this.#connections.get(info.id);
+        if (connection && info.authToken && !connection.usedAuthToken &&
+            (connection.state === "connecting" || connection.state === "failed")) {
+            voipDiagnostics.log({
+                level: "info",
+                component: "RelayTransport",
+                event: "relay_reconnect_with_auth",
+                direction: "internal",
+                callId: this.callId,
+                data: { id: info.id, previousState: connection.state }
+            });
+            this.#closePeerObjects(connection);
+            connection.state = "none";
+            connection.connectPromise = null;
+        }
+        void this.#ensureConnection(info);
     };
     send = (packet, ip, port) => {
         const requestedId = getConnectionIdentifier(ip, port);
@@ -699,6 +739,7 @@ export class RelayRtcTransport {
             if (connection.state === "closed" || connection.state === "failed" || pc.signalingState === "closed") {
                 return;
             }
+            connection.usedAuthToken = Boolean(connection.info.authToken);
             const remoteSdp = buildRemoteRelayAnswer(offer.sdp ?? "", {
                 ...connection.info,
                 port: getRtcConnectPort(connection.info),

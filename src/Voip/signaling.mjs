@@ -69,6 +69,7 @@ export class SignalingBridge {
     #signalingEventListener = null;
     #signalingErrorListener = null;
     #incomingOfferListener = null;
+    #relayNodeListener = null;
     constructor(config) {
         this.#sock = config.sock;
         this.#logger = config.logger || config.sock?.logger || null;
@@ -130,6 +131,25 @@ export class SignalingBridge {
     };
     setIncomingOfferListener = (listener) => {
         this.#incomingOfferListener = listener;
+    };
+    setRelayNodeListener = (listener) => {
+        this.#relayNodeListener = listener;
+    };
+    // The WASM event-156 relay list omits auth tokens, so any <relay> stanza
+    // content (offer ack, peer transport/accept) must be routed to the relay
+    // transport directly, before the WASM processes the ack and emits 156.
+    #emitRelayNode = (node, callId, source) => {
+        if (!this.#relayNodeListener || !node) return;
+        try {
+            this.#relayNodeListener(node, callId, source);
+        } catch (err) {
+            this.#diag("warn", "relay_node_listener_failed", {
+                direction: "internal",
+                callId,
+                source,
+                error: err?.message
+            });
+        }
     };
     getCallKey = (callId) => {
         return callId ? this.#callKeysById.get(callId) : undefined;
@@ -518,6 +538,7 @@ export class SignalingBridge {
                     });
                     this.#signalingErrorListener?.(signalingTag, errorDetail, effectivePeerJid, callId);
                 }
+                this.#emitRelayNode(ackNode, callId, `ack:${signalingTag}`);
                 const targetVoip = this.#getEngineForCall(callId);
                 if (!targetVoip)
                     return;
@@ -746,6 +767,9 @@ export class SignalingBridge {
             routedPeerJid: sanitizeJid(routedPeerJid)
         });
 
+        if (!isOffer) {
+            this.#emitRelayNode(node, callIdForRouting, `incoming:${usableNode.tag}`);
+        }
         const targetVoip = this.#getEngineForCall(callIdForRouting) || voip;
         const offerSignalingMsg = isOffer ? {
             payload: b64,
