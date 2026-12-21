@@ -131,6 +131,7 @@ export function parseRelayEndpoints(node) {
     };
     scanContainer(node);
 
+    const relayDiag = { childTags: {}, credIds: [], te2CredIds: [] };
     for (const relayNode of relayNodes) {
         uuid = relayNode.attrs?.uuid || uuid;
         if (relayNode.attrs?.self_pid) selfPid = parseInt(relayNode.attrs.self_pid, 10);
@@ -143,15 +144,24 @@ export function parseRelayEndpoints(node) {
 
         for (const rc of relayChildren) {
             if (!rc || typeof rc !== "object") continue;
+            relayDiag.childTags[rc.tag] = (relayDiag.childTags[rc.tag] || 0) + 1;
             if (rc.tag === "participant" && rc.attrs?.jid) {
                 if (!seenParticipants.has(rc.attrs.jid)) {
                     seenParticipants.add(rc.attrs.jid);
                     participantJids.push(rc.attrs.jid);
                 }
             } else if (rc.tag === "key" && rc.content) {
-                relayKey = (Buffer.isBuffer(rc.content) || rc.content instanceof Uint8Array)
-                    ? Buffer.from(rc.content)
-                    : rc.content;
+                // Relay key arrives as ASCII base64 text (24 chars) and is used
+                // verbatim as ICE pwd; keep it as text, not raw bytes, or it
+                // gets base64-encoded a second time downstream.
+                if (Buffer.isBuffer(rc.content) || rc.content instanceof Uint8Array) {
+                    const bytes = Buffer.from(rc.content);
+                    relayKey = /^[A-Za-z0-9+/=_-]+$/.test(bytes.toString("utf8"))
+                        ? bytes.toString("utf8")
+                        : bytes;
+                } else {
+                    relayKey = rc.content;
+                }
             } else if (rc.tag === "token" && rc.content) {
                 const id = rc.attrs?.id || "0";
                 tokens.set(id, (Buffer.isBuffer(rc.content) || rc.content instanceof Uint8Array)
@@ -162,6 +172,7 @@ export function parseRelayEndpoints(node) {
                 authTokens.set(id, (Buffer.isBuffer(rc.content) || rc.content instanceof Uint8Array)
                     ? Buffer.from(rc.content)
                     : rc.content);
+                relayDiag.credIds.push(id);
             }
         }
 
@@ -172,11 +183,21 @@ export function parseRelayEndpoints(node) {
                 const port = (addrBytes[4] << 8) | addrBytes[5];
                 const tokenId = rc.attrs?.token_id || "0";
                 const authTokenId = rc.attrs?.auth_token_id || "";
+                const isFna = rc.attrs?.is_fna === "1";
+                relayDiag.te2CredIds.push(authTokenId || "-");
+                // auth_token_id defaults to 0 in the stanza grammar; when the
+                // attr is absent on a non-FNA endpoint, fall back to table
+                // entry 0, or to the sole table entry.
+                let authToken = authTokenId ? authTokens.get(authTokenId) : undefined;
+                if (!authToken && !authTokenId && !isFna) {
+                    authToken = authTokens.get("0")
+                        ?? (authTokens.size === 1 ? [...authTokens.values()][0] : undefined);
+                }
                 relays.push({
                     ip,
                     port,
                     token: tokens.get(tokenId) || "",
-                    authToken: authTokenId ? authTokens.get(authTokenId) : undefined,
+                    authToken,
                     key: relayKey,
                     relayId: parseInt(rc.attrs?.relay_id || "0", 10),
                     protocol: rc.attrs?.protocol ? parseInt(rc.attrs.protocol, 10) : 0,
@@ -184,7 +205,7 @@ export function parseRelayEndpoints(node) {
                     relayName: rc.attrs?.relay_name || "",
                     tokenId: parseInt(tokenId, 10),
                     authTokenId: authTokenId === "" ? undefined : parseInt(authTokenId, 10),
-                    isFna: rc.attrs?.is_fna === "1",
+                    isFna,
                     addressBytes: addrBytes
                 });
             }
@@ -196,7 +217,7 @@ export function parseRelayEndpoints(node) {
         return (a.c2rRtt ?? Infinity) - (b.c2rRtt ?? Infinity);
     });
 
-    return { relays, participantJids, uuid, selfPid, peerPid };
+    return { relays, participantJids, uuid, selfPid, peerPid, relayDiag };
 }
 
 export class CallManager extends EventEmitter {
@@ -1058,7 +1079,7 @@ export class CallManager extends EventEmitter {
             const active = [...this.calls.values()].filter(s => !s.ended);
             if (active.length === 1) session = active[0];
         }
-        const { relays } = parseRelayEndpoints(node);
+        const { relays, relayDiag } = parseRelayEndpoints(node);
         const withAuth = relays.filter(r => r.authToken);
         this.#diag("info", "incoming_relay_node_processed", {
             direction: "incoming",
@@ -1066,8 +1087,12 @@ export class CallManager extends EventEmitter {
             source,
             nodeTag: node?.tag || "",
             relayCount: relays.length,
-            authTokenCount: withAuth.length,
-            authTokenLengths: [...new Set(withAuth.map(r => r.authToken?.length ?? String(r.authToken).length))],
+            credCount: withAuth.length,
+            credLens: [...new Set(withAuth.map(r => r.authToken?.length ?? String(r.authToken).length))],
+            credTableIds: relayDiag?.credIds ?? [],
+            te2CredIds: relayDiag?.te2CredIds ?? [],
+            childTags: relayDiag?.childTags ?? {},
+            endpoints: relays.map(r => `${r.ip}:${r.port}:c${r.authTokenId ?? "-"}:${r.authToken ? 1 : 0}`).join(","),
             fnaCount: relays.filter(r => r.isFna).length,
             sessionFound: Boolean(session)
         });

@@ -250,6 +250,13 @@ export class RelayRtcTransport {
     maxBufferedPackets;
     #relayInfoById = new Map();
     #connections = new Map();
+    // Stanza-supplied ICE credentials (from <relay> ack/offer parsing).
+    // WASM event-156 relay lists omit auth tokens and may use a different
+    // port for the same relay IP, so exact ip:port merging misses; keep a
+    // registry keyed by IP and by credential id to re-attach them.
+    #credByIp = new Map();
+    #credById = new Map();
+    #credList = [];
     #totals = createEmptyStats();
     #wrtcPromise = null;
     constructor(config) {
@@ -258,6 +265,23 @@ export class RelayRtcTransport {
         this.maxBufferedBytes = Number(config?.maxRelayBufferedBytes ?? MAX_BUFFER_SIZE);
         this.maxBufferedPackets = Number(config?.maxRelayBufferedPackets ?? DEFAULT_MAX_BUFFERED_PACKETS);
     }
+    #registerCred = (ip, credId, cred, keyVal) => {
+        if (!cred) return;
+        const entry = { ip, credId, cred, keyVal };
+        if (ip) this.#credByIp.set(ip, entry);
+        if (credId != null) this.#credById.set(String(credId), entry);
+        if (!this.#credList.some(e => e.ip === ip && String(e.credId) === String(credId))) {
+            this.#credList.push(entry);
+        }
+    };
+    #lookupCred = (info) => {
+        if (info.ip && this.#credByIp.has(info.ip)) return this.#credByIp.get(info.ip);
+        if (info.authTokenId != null && this.#credById.has(String(info.authTokenId))) {
+            return this.#credById.get(String(info.authTokenId));
+        }
+        if (this.#credList.length === 1) return this.#credList[0];
+        return null;
+    };
     updateRelayList = (update) => {
         if (!update || typeof update !== "object") return;
         // Tolerate camelCase variants of the WASM relay-list JSON fields.
@@ -348,14 +372,45 @@ export class RelayRtcTransport {
                     }
                 }
             }
-            for (const id of this.#relayInfoById.keys()) {
-                if (!nextInfoById.has(id))
-                    this.#closeConnection(id);
+            // Merge stanza credentials into WASM infos by IP / credential id
+            // (ports differ: stanza 3480 vs WASM 3478 for the same relay).
+            let mergeHits = 0;
+            const uniqueNext = [...new Set(nextInfoById.values())];
+            for (const info of uniqueNext) {
+                if (!info.authToken) {
+                    const hit = this.#lookupCred(info);
+                    if (hit) {
+                        info.authToken = hit.cred;
+                        if (info.authTokenId == null) info.authTokenId = hit.credId;
+                        if (!info.key && hit.keyVal) info.key = hit.keyVal;
+                        mergeHits++;
+                    }
+                }
+            }
+            voipDiagnostics.log({
+                level: "info",
+                component: "RelayTransport",
+                event: "relay_cred_merge",
+                direction: "internal",
+                callId: this.callId,
+                data: {
+                    mergeHits,
+                    total: uniqueNext.length,
+                    credLens: uniqueNext.map(i => i.authToken ? (credentialBytes(i.authToken)?.length ?? String(i.authToken).length) : 0),
+                    endpoints: uniqueNext.map(i => `${i.ip}:${i.port}:c${i.authTokenId ?? "-"}:${i.authToken ? 1 : 0}`).join(","),
+                }
+            });
+            for (const [id, existing] of this.#relayInfoById) {
+                if (nextInfoById.has(id)) continue;
+                // Keep stanza endpoints that carry credentials or share an IP
+                // with a WASM relay; closing them killed the only dials that
+                // had a valid ICE ufrag.
+                const keep = Boolean(existing.authToken) || uniqueNext.some(i => i.ip === existing.ip);
+                if (!keep) this.#closeConnection(id);
             }
             for (const [id, info] of nextInfoById) {
                 const existing = this.#relayInfoById.get(id);
                 if (existing) {
-                    // WASM event-156 omits auth tokens; keep stanza-supplied ones.
                     if (!info.authToken && existing.authToken) info.authToken = existing.authToken;
                     if (info.authTokenId == null && existing.authTokenId != null) info.authTokenId = existing.authTokenId;
                     if (!info.key && existing.key) info.key = existing.key;
@@ -415,7 +470,8 @@ export class RelayRtcTransport {
             callId: this.callId,
             data: {
                 count: endpoints.length,
-                endpoints: endpoints.map(ep => ({ ip: ep.ip, port: ep.port, clientPort: (USE_ORIGINAL_RELAY_PORTS && ep.port < 10000) ? ep.port : TRUE_WEB_CLIENT_RELAY_PORT, name: ep.relayName }))
+                credCount: endpoints.filter(ep => ep.authToken).length,
+                endpoints: endpoints.map(ep => `${ep.ip}:${ep.port}:c${ep.authTokenId ?? "-"}:${ep.authToken ? 1 : 0}`).join(",")
             }
         });
         const nextInfoById = new Map();
@@ -445,7 +501,12 @@ export class RelayRtcTransport {
             let key = undefined;
             if (ep.key) {
                 if (Buffer.isBuffer(ep.key) || ep.key instanceof Uint8Array || Array.isArray(ep.key)) {
-                    key = credentialBytes(ep.key);
+                    const keyBytes = credentialBytes(ep.key);
+                    // Relay key is ASCII base64 text used verbatim as ICE pwd;
+                    // encoding those bytes again yields a wrong 32-char pwd.
+                    key = keyBytes && /^[A-Za-z0-9+/=_-]+$/.test(keyBytes.toString("utf8"))
+                        ? keyBytes.toString("utf8")
+                        : keyBytes;
                 } else if (typeof ep.key === "string") {
                     if (/^[0-9a-fA-F]+$/.test(ep.key) && ep.key.length % 2 === 0 && ep.key.length >= 64) {
                         key = Buffer.from(ep.key, "hex");
@@ -493,6 +554,21 @@ export class RelayRtcTransport {
             this.#relayInfoById.set(id, info);
         }
         const uniqueInfos = new Set(nextInfoById.values());
+        for (const info of uniqueInfos) {
+            if (info.authToken) this.#registerCred(info.ip, info.authTokenId, info.authToken, info.key);
+        }
+        // Attach credentials to already-known relays at the same IP on a
+        // different port (e.g. WASM 3478 vs stanza 3480) and redial them.
+        for (const existing of new Set(this.#relayInfoById.values())) {
+            if (uniqueInfos.has(existing) || existing.authToken) continue;
+            const hit = this.#lookupCred(existing);
+            if (hit) {
+                existing.authToken = hit.cred;
+                if (existing.authTokenId == null) existing.authTokenId = hit.credId;
+                if (!existing.key && hit.keyVal) existing.key = hit.keyVal;
+                this.#ensureConnectionWithAuth(existing);
+            }
+        }
         for (const info of uniqueInfos) {
             this.#ensureConnectionWithAuth(info);
         }
