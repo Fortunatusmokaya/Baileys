@@ -15,6 +15,7 @@ import type { Label } from './Label'
 import type { LabelAssociation } from './LabelAssociation'
 import type { MessageUpsertType, MessageUserReceiptUpdate, WAMessage, WAMessageKey, WAMessageUpdate } from './Message'
 import type { ConnectionState, NewChatMessageCapInfo } from './State'
+import type { VoipCallSession } from './Voip'
 
 // TODO: refactor this mess
 export type BaileysEventMap = {
@@ -109,6 +110,12 @@ export type BaileysEventMap = {
 
 	/** Receive an update on a call, including when the call was received, rejected, accepted */
 	call: WACallEvent[]
+	/**
+	 * An incoming VoIP call that can be answered with `session.accept(...)`.
+	 * Only emitted when VoIP is enabled (`config.voip`/`enableVoip`) or a
+	 * listener for this event is registered before the call arrives.
+	 */
+	'call.incoming': VoipCallSession
 	'labels.edit': Label
 	'labels.association': { association: LabelAssociation; type: 'add' | 'remove' }
 

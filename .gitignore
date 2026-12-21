@@ -24,3 +24,9 @@ test.ts
 TestData
 wa-logs*
 coverage
+# VoIP runtime diagnostics log
+voip-debug.log
+
+# VoIP WASM binary: fetched at build time by scripts/fetch-voip-wasm.mjs,
+# never committed (see src/Voip/NOTICE.md). lib/ is already ignored above.
+src/Assets/Wasm/whatsapp.wasm

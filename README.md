@@ -771,6 +771,74 @@ await sock.updateMediaMessage(msg)
 await sock.rejectCall(callId, callFrom)
 ```
 
+## VoIP Calls (voice + send-only video)
+
+Experimental voice/video calling is built in, based on the VoIP runtime from
+[innovatorssoft/Baileys](https://github.com/innovatorssoft/Baileys) driving
+WhatsApp Web's VoIP WASM stack (see `src/Voip/NOTICE.md` for provenance and
+risks — using it may breach WhatsApp's Terms of Service).
+
+Requirements, only needed when you actually place/answer calls:
+
+- the `ffmpeg` system binary on `PATH` (decodes your audio/video files)
+- the optional native dependency `@roamhq/wrtc` (installed automatically as an
+  optional dependency; if its binary is unavailable for your platform, calls
+  fail with a clear error and normal messaging is unaffected)
+- network access at install/build time: the ~9.8 MB WhatsApp VoIP WASM binary
+  is not committed to this repo; the build downloads it from a pinned
+  innovatorssoft/Baileys commit and verifies its SHA-256
+  (`scripts/fetch-voip-wasm.mjs`). If that fetch fails the build still
+  succeeds with a loud warning and messaging works, but calls throw a clear
+  error until you run `node ./scripts/fetch-voip-wasm.mjs` and rebuild
+
+Video is **send-only**: you stream a local file as your camera and audio is
+bidirectional, but the other party's video is not received/rendered.
+
+Stream a video file in an outbound video call:
+
+```ts
+const session = await sock.initiateCall('12345678901@s.whatsapp.net', {
+	isVideo: true,
+	videoSource: './video.mp4',
+	audioSource: './video.mp4', // or a separate audio file, or 'silence'
+	videoWidth: 640,
+	videoHeight: 480,
+	videoFps: 15,
+	videoLoop: true,
+	repeatAudio: true,
+	durationMs: 60_000 // auto-hangup after 60s
+})
+
+session.on('ringing', () => console.log('ringing'))
+session.on('connected', () => console.log('connected'))
+session.on('audio', pcm => {
+	// 16 kHz mono Float32 PCM from the remote peer
+})
+session.on('ended', reason => console.log('call ended:', reason))
+
+// later:
+await sock.endCall(session.callId)
+```
+
+Answer incoming calls (enable VoIP in config, or just register the listener —
+either makes the socket initialise the VoIP client lazily):
+
+```ts
+const sock = makeWASocket({ auth, voip: { maxConcurrentCalls: 1 } })
+
+sock.ev.on('call.incoming', async session => {
+	console.log('incoming', session.isVideo ? 'video' : 'voice', 'call from', session.peerJid)
+	await session.accept({ videoSource: './video.mp4', audioSource: './audio.mp3' })
+	// or: await session.reject()
+})
+```
+
+Other call APIs: `sock.initiateCalls(requests)`, `sock.acceptCall(callId, options)`,
+`sock.endAllCalls()`, `sock.getActiveCalls()`, `sock.getCall(callId)`,
+`sock.setVoipOptions(options)`, `sock.getVoipMemoryStats()`,
+`sock.getVoipClient()`. The existing `call` event and
+`sock.rejectCall(callId, callFrom)` keep working as before.
+
 ## Send States in Chat
 
 ### Reading Messages

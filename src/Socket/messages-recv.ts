@@ -1,5 +1,6 @@
 import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
+import { execFile } from 'child_process'
 import { randomBytes } from 'crypto'
 import Long from 'long'
 import { proto } from '../../WAProto/index.js'
@@ -17,6 +18,13 @@ import type {
 	MessageUserReceipt,
 	NewChatMessageCapInfo,
 	SocketConfig,
+	VoipAcceptOptions,
+	VoipCallOptions,
+	VoipCallRequest,
+	VoipCallSession,
+	VoipCallSummary,
+	VoipClient,
+	VoipConfigOptions,
 	WACallEvent,
 	WAMessage,
 	WAMessageKey,
@@ -87,6 +95,7 @@ import {
 } from '../WABinary'
 import { extractGroupMetadata } from './groups'
 import { makeMessagesSocket } from './messages-send'
+import { assertVoipWasmAvailable } from './voip-wasm'
 
 type MexGqlData = Record<string, unknown>
 
@@ -549,7 +558,200 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		await sendNode(stanza)
 	}
 
+	// --- VoIP calling (voice + send-only video) ---
+	// The runtime in src/Voip/ is vendored from innovatorssoft/Baileys and is
+	// loaded lazily on first use so normal messaging never pays for the WASM
+	// stack, the optional @roamhq/wrtc native dependency, or FFmpeg.
+	type VoipRuntimeClient = VoipClient & {
+		initWithSocket(sock: unknown): Promise<void>
+		on(event: string, listener: (arg: VoipCallSession) => void): unknown
+	}
+
+	let voipClient: VoipRuntimeClient | undefined
+	let voipClientPromise: Promise<VoipRuntimeClient> | undefined
+	let pendingVoipOptions: VoipConfigOptions | undefined
+
+	const voipDisabled = () => config.voip === false || config.enableVoip === false
+	const voipWanted = () =>
+		!voipDisabled() &&
+		(!!config.voip ||
+			!!config.enableVoip ||
+			(ev as unknown as { listenerCount?: (event: string) => number }).listenerCount?.('call.incoming')! > 0)
+
+	const getVoipClient = async (): Promise<VoipRuntimeClient> => {
+		if (voipClient) {
+			return voipClient
+		}
+
+		if (!voipClientPromise) {
+			voipClientPromise = (async () => {
+				// The WASM binary is fetched at build time and the build is
+				// fail-soft, so fail here with a clear error if it is absent.
+				assertVoipWasmAvailable()
+				// Non-literal specifier: the .mjs runtime is copied into lib/Voip
+				// by the build (scripts/copy-voip-assets.mjs), it is not type-checked.
+				const voipModulePath = '../Voip/index.mjs'
+				const { VoipClient: VoipClientCtor } = (await import(voipModulePath)) as {
+					VoipClient: new (config: VoipConfigOptions) => VoipRuntimeClient
+				}
+				const voipConfig: VoipConfigOptions = {
+					...(typeof config.voip === 'object' ? config.voip : {}),
+					...pendingVoipOptions
+				}
+				voipConfig.logger ??= logger
+				const client = new VoipClientCtor(voipConfig)
+				// The vendored runtime expects a few helpers this layer does not
+				// expose under the same names; shim them onto the real socket.
+				const voipSock = {
+					...sock,
+					sendNode,
+					query,
+					authState,
+					signalRepository,
+					ws,
+					ev,
+					assertSessions,
+					getPrivacyTokens: (jids: string[]) => issuePrivacyTokens(jids),
+					presenceSubscribe: async (toJid: string) =>
+						sendNode({
+							tag: 'presence',
+							attrs: { to: toJid, id: sock.generateMessageTag(), type: 'subscribe' },
+							content: undefined
+						})
+				}
+				await client.initWithSocket(voipSock)
+				client.on('call_incoming', session => {
+					ev.emit('call.incoming', session)
+				})
+				voipClient = client
+				return client
+			})().catch(err => {
+				voipClientPromise = undefined
+				throw err
+			})
+		}
+
+		return voipClientPromise
+	}
+
+	let ffmpegCheck: Promise<boolean> | undefined
+	const assertFfmpegAvailable = async (sources: (string | undefined)[]) => {
+		if (!sources.some(source => source && source !== 'silence')) {
+			return
+		}
+
+		ffmpegCheck ??= new Promise<boolean>(resolve => {
+			execFile('ffmpeg', ['-version'], { timeout: 5000 }, err => resolve(!err))
+		})
+		if (!(await ffmpegCheck)) {
+			throw new Boom(
+				'VoIP audio/video file streaming requires the ffmpeg binary on PATH, which was not found. Install FFmpeg to place or answer calls with a media source.',
+				{ statusCode: 500 }
+			)
+		}
+	}
+
+	const initiateCall = async (jid: string, options: VoipCallOptions = {}): Promise<VoipCallSession> => {
+		if (!authState.creds.me?.id) {
+			throw new Boom('Not authenticated', { statusCode: 401 })
+		}
+
+		const isVideo = options.isVideo ?? !!options.videoSource
+		if (isVideo && !options.videoSource) {
+			throw new Boom('videoSource is required for an outbound video call', { statusCode: 400 })
+		}
+
+		await assertFfmpegAvailable([options.audioSource, options.videoSource])
+		const client = await getVoipClient()
+		const session = await client.call(jid, { ...options, isVideo })
+		await callOfferCache.set(session.callId, {
+			chatId: jid,
+			from: authState.creds.me.id,
+			id: session.callId,
+			date: new Date(),
+			offline: false,
+			status: 'offer',
+			isVideo,
+			isGroup: isJidGroup(jid),
+			groupJid: isJidGroup(jid) ? jid : undefined
+		})
+		return session
+	}
+
+	const initiateCalls = async (requests: VoipCallRequest[]): Promise<VoipCallSession[]> => {
+		const client = await getVoipClient()
+		return client.callMany(requests)
+	}
+
+	const acceptCall = async (
+		callId: string,
+		callFromOrOptions?: string | VoipAcceptOptions,
+		isVideo?: boolean,
+		options?: VoipAcceptOptions
+	): Promise<VoipCallSession | undefined> => {
+		const opt: VoipAcceptOptions =
+			typeof callFromOrOptions === 'object' && callFromOrOptions !== null ? callFromOrOptions : (options ?? {})
+		await assertFfmpegAvailable([opt.audioSource, opt.videoSource])
+
+		if (voipClient?.getCall(callId) || typeof callFromOrOptions !== 'string') {
+			const client = await getVoipClient()
+			return client.acceptCall(callId, opt)
+		}
+
+		// No VoIP session for this call (VoIP not initialised): fall back to a
+		// plain accept stanza, matching the pre-VoIP behaviour of other forks.
+		const meId = authState.creds.me?.id
+		if (!meId) {
+			throw new Boom('Not authenticated', { statusCode: 401 })
+		}
+
+		const acceptContent: BinaryNode[] = [{ tag: 'audio', attrs: { rate: '16000', enc: 'opus' }, content: undefined }]
+		if (isVideo) {
+			acceptContent.push({ tag: 'video', attrs: { dec: 'H264', device_orientation: '0' }, content: undefined })
+		}
+
+		acceptContent.push(
+			{ tag: 'net', attrs: { medium: '2' }, content: undefined },
+			{ tag: 'encopt', attrs: { keygen: '2' }, content: undefined }
+		)
+		await query({
+			tag: 'call',
+			attrs: { from: meId, to: callFromOrOptions, id: randomBytes(16).toString('hex').toUpperCase() },
+			content: [
+				{ tag: 'accept', attrs: { 'call-id': callId, 'call-creator': callFromOrOptions }, content: acceptContent }
+			]
+		})
+		return undefined
+	}
+
+	const endCall = async (callId: string, reason?: string) => {
+		voipClient?.endCall(callId, reason)
+	}
+
+	const endAllCalls = async () => {
+		voipClient?.endAllCalls()
+	}
+
+	const getActiveCalls = async (): Promise<VoipCallSummary[]> => voipClient?.getActiveCalls() ?? []
+
+	const getCall = async (callId: string): Promise<VoipCallSession | undefined> => voipClient?.getCall(callId)
+
+	const getActiveCallCount = async (): Promise<number> => voipClient?.getActiveCallCount() ?? 0
+
+	const setVoipOptions = async (options: VoipConfigOptions) => {
+		pendingVoipOptions = { ...pendingVoipOptions, ...options }
+		voipClient?.setOptions(options)
+	}
+
+	const getVoipMemoryStats = async (): Promise<Record<string, unknown>> =>
+		voipClient?.getMemoryStats() ?? { initialized: false }
+
 	const rejectCall = async (callId: string, callFrom: string) => {
+		if (voipClient?.getCall(callId)) {
+			await voipClient.rejectCall(callId)
+			return
+		}
+
 		const stanza: BinaryNode = {
 			tag: 'call',
 			attrs: {
@@ -1817,6 +2019,15 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			}
 
 			if (status === 'offer') {
+				if (!voipClient && voipWanted()) {
+					try {
+						const client = await getVoipClient()
+						await client.processIncomingCall(node)
+					} catch (err) {
+						logger.warn({ err, callId }, 'failed to initialise VoIP client on incoming call offer')
+					}
+				}
+
 				call.isVideo = !!getBinaryNodeChild(infoChild, 'video')
 				call.isGroup = infoChild.attrs.type === 'group' || !!infoChild.attrs['group-jid']
 				call.groupJid = infoChild.attrs['group-jid']
@@ -2053,6 +2264,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	const inFlight463Recoveries = new Set<string>()
 
 	ev.on('connection.update', ({ isOnline, connection }) => {
+		if (connection === 'open' && !voipClient && voipWanted()) {
+			getVoipClient().catch(err => logger.warn({ err }, 'failed to initialise VoIP client on connection open'))
+		}
+
 		if (typeof isOnline !== 'undefined') {
 			sendActiveReceipts = isOnline
 			logger.trace(`sendActiveReceipts set to "${sendActiveReceipts}"`)
@@ -2084,6 +2299,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	})
 
 	registerSocketEndHandler(() => {
+		voipClient?.endAllCalls()
 		if (!config.msgRetryCounterCache && msgRetryCache.close) {
 			msgRetryCache.close()
 		}
@@ -2167,6 +2383,17 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		sendMessageAck,
 		sendRetryRequest,
 		rejectCall,
+		initiateCall,
+		initiateCalls,
+		acceptCall,
+		endCall,
+		endAllCalls,
+		getActiveCalls,
+		getCall,
+		getActiveCallCount,
+		setVoipOptions,
+		getVoipClient,
+		getVoipMemoryStats,
 		fetchMessageHistory,
 		requestPlaceholderResend,
 		messageRetryManager

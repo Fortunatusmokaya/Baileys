@@ -6,6 +6,7 @@ import type { AuthenticationState, LIDMapping, SignalAuthState, TransactionCapab
 import type { GroupMetadata } from './GroupMetadata'
 import { type MediaConnInfo, type WAMessageKey } from './Message'
 import type { SignalRepositoryWithLIDStore } from './Signal'
+import type { VoipConfigOptions } from './Voip'
 
 export type WAVersion = [number, number, number]
 export type WABrowserDescription = [string, string, string]
@@ -144,6 +145,18 @@ export type SocketConfig = {
 
 	/** cached group metadata, use to prevent redundant requests to WA & speed up msg sending */
 	cachedGroupMetadata: (jid: string) => Promise<GroupMetadata | undefined>
+
+	/**
+	 * VoIP calling (voice + send-only video file streaming). `true` enables it
+	 * with defaults, an object enables it with those options, `false` disables
+	 * incoming-call handling entirely. When unset, VoIP is initialised lazily
+	 * on the first call API use or when a `call.incoming` listener exists.
+	 * Requires the `ffmpeg` system binary and the optional `@roamhq/wrtc`
+	 * dependency at call time; neither is needed for normal messaging.
+	 */
+	voip?: boolean | VoipConfigOptions
+	/** Alias for enabling VoIP, kept for compatibility with other Baileys forks. */
+	enableVoip?: boolean
 
 	makeSignalRepository: (
 		auth: SignalAuthState,

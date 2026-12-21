@@ -23,7 +23,7 @@
   "scripts": {
     "build:all": "npm run build && npm run build:docs",
     "build:docs": "typedoc",
-    "build": "tsc -P tsconfig.build.json && tsc-esm-fix --tsconfig=tsconfig.build.json --ext=.js",
+    "build": "node ./scripts/fetch-voip-wasm.mjs --soft && tsc -P tsconfig.build.json && tsc-esm-fix --tsconfig=tsconfig.build.json --ext=.js && node ./scripts/copy-voip-assets.mjs",
     "changelog:last": "conventional-changelog -p angular -r 2",
     "changelog:preview": "conventional-changelog -p angular -u",
     "changelog:update": "conventional-changelog -p angular -i CHANGELOG.md -s -r 0",
@@ -52,6 +52,9 @@
     "protobufjs": "^7.5.6",
     "whatsapp-rust-bridge": "0.5.4",
     "ws": "^8.13.0"
+  },
+  "optionalDependencies": {
+    "@roamhq/wrtc": "^0.10.0"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.1",
