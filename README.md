@@ -1355,6 +1355,40 @@ sock.ws.on('CB:edge_routing,id:abcd', (node: BinaryNode) => { })
 sock.ws.on('CB:edge_routing,id:abcd,routing_info', (node: BinaryNode) => { })
 ```
 
+## Message Scheduler
+
+Schedule messages to be sent automatically at a specific time or after a delay. The queue is **in-memory only** — pending messages are lost when the process restarts. The internal timer auto-starts when a message is scheduled and auto-stops when the queue is empty.
+
+```ts
+import { createMessageScheduler } from '@whiskeysockets/baileys'
+
+const scheduler = createMessageScheduler(
+	(jid, content) => sock.sendMessage(jid, content),
+	{
+		maxQueue: 1000, // max pending messages (default 1000)
+		checkInterval: 1000, // queue check interval in ms (default 1000)
+		onSent: (s, msg) => console.log(`Sent scheduled message to ${s.jid}`),
+		onFailed: (s, err) => console.error(`Scheduled message failed: ${err.message}`)
+	}
+)
+
+// Send at a specific time
+const entry = scheduler.schedule(jid, { text: 'Happy Birthday!' }, new Date('2026-12-25T09:00:00'))
+
+// Send after a delay (30 minutes)
+scheduler.scheduleDelay(jid, { text: 'Reminder!' }, 30 * 60 * 1000)
+
+// Inspect / cancel
+const pending = scheduler.getPending()
+scheduler.cancel(entry.id)
+scheduler.cancelForJid(jid)
+
+// Stop/start the timer (queue is preserved), or wipe everything
+scheduler.stop()
+scheduler.start()
+scheduler.clearAll()
+```
+
 # License
 Copyright (c) 2026 Rajeh Taher/WhiskeySockets
 
