@@ -71,6 +71,7 @@ export class SignalingBridge {
     #incomingOfferListener = null;
     #relayNodeListener = null;
     #preacceptAtByCall = new Map();
+    #firstSeenAtByCall = new Map();
     constructor(config) {
         this.#sock = config.sock;
         this.#logger = config.logger || config.sock?.logger || null;
@@ -360,7 +361,9 @@ export class SignalingBridge {
             const encCount = parseCountAttr(rootEnc?.attrs.count);
             let includeDeviceIdentity = false;
             for (const destNode of destinations) {
-                const targetJid = String(destNode.attrs.jid ?? "").trim();
+                const targetJid = this.#normalizeDeviceJid(String(destNode.attrs.jid ?? "").trim());
+                if (targetJid && destNode.attrs.jid !== targetJid)
+                    destNode.attrs.jid = targetJid;
                 const destEnc = getBinaryNodeChild(destNode, "enc");
                 if (!targetJid || !destEnc || !(destEnc.content instanceof Uint8Array))
                     continue;
@@ -381,9 +384,10 @@ export class SignalingBridge {
                         targetJid: sanitizeJid(targetJid),
                         error: encErr?.message
                     });
-                    for (const d of destinations)
-                        removeNodeChildrenByTag(d, "enc");
-                    break;
+                    // One bad device (e.g. hosted device 99) must not kill
+                    // the whole call: drop only this destination's enc and
+                    // continue encrypting for the remaining devices.
+                    removeNodeChildrenByTag(destNode, "enc");
                 }
             }
             if (includeDeviceIdentity)
@@ -781,6 +785,9 @@ export class SignalingBridge {
         if (!isOffer) {
             this.#emitRelayNode(node, callIdForRouting, `incoming:${usableNode.tag}`);
         }
+        if (callIdForRouting && !this.#firstSeenAtByCall.has(callIdForRouting)) {
+            this.#firstSeenAtByCall.set(callIdForRouting, Date.now());
+        }
         if (usableNode.tag === "preaccept" && callIdForRouting) {
             this.#preacceptAtByCall.set(callIdForRouting, Date.now());
         }
@@ -792,13 +799,23 @@ export class SignalingBridge {
             // (inside the serialized queue, so transport stays behind it)
             // until that much time has passed since preaccept.
             const holdMs = Number(process.env.CALL_ACCEPT_HOLD_MS ?? 2500);
+            // Base the hold on the earliest stanza seen for this call:
+            // preaccept sometimes arrives from a different device JID (or
+            // another bot session's bridge) and never lands in
+            // #preacceptAtByCall here, which used to add a needless 1s
+            // hold even though relay allocation had long finished.
             const preacceptAt = this.#preacceptAtByCall.get(callIdForRouting);
-            const waitMs = preacceptAt ? Math.max(0, holdMs - (Date.now() - preacceptAt)) : Math.min(holdMs, 1000);
+            const firstSeenAt = this.#firstSeenAtByCall.get(callIdForRouting);
+            const anchorAt = Math.min(preacceptAt ?? Infinity, firstSeenAt ?? Infinity);
+            const waitMs = Number.isFinite(anchorAt)
+                ? Math.max(0, holdMs - (Date.now() - anchorAt))
+                : Math.min(holdMs, 1000);
             if (waitMs > 0) {
                 this.#diag("info", "accept_dispatch_held", { direction: "internal", callId: callIdForRouting, waitMs });
                 await new Promise((r) => setTimeout(r, waitMs));
             }
             this.#preacceptAtByCall.delete(callIdForRouting);
+            this.#firstSeenAtByCall.delete(callIdForRouting);
         }
         const targetVoip = this.#getEngineForCall(callIdForRouting) || voip;
         const offerSignalingMsg = isOffer ? {
@@ -1171,8 +1188,9 @@ export class SignalingBridge {
 
         return voipNode;
     };
-    #encryptCallKey = async (targetJid, rawCallKey, count) => {
+    #encryptCallKey = async (rawTargetJid, rawCallKey, count) => {
         const { encodeWAMessage } = this.#baileys;
+        const targetJid = this.#normalizeDeviceJid(rawTargetJid);
         const primaryDeviceJid = this.#toPrimaryDeviceJid(targetJid);
         const sessionTargets = primaryDeviceJid && primaryDeviceJid !== targetJid
             ? [primaryDeviceJid, targetJid]
@@ -1194,13 +1212,30 @@ export class SignalingBridge {
     #ensureSignalSessions = async (jids, refresh) => {
         const { parseAndInjectE2ESessions } = this.#baileys;
         const missing = [];
-        for (const jid of [...new Set(jids.filter(Boolean))]) {
-            const signalId = this.#sock.signalRepository.jidToSignalProtocolAddress(jid);
+        for (const rawJid of [...new Set(jids.filter(Boolean))]) {
+            const jid = this.#normalizeDeviceJid(rawJid);
+            let signalId;
+            try {
+                signalId = this.#sock.signalRepository.jidToSignalProtocolAddress(jid);
+            } catch (err) {
+                this.#diag("warn", "signal_session_target_skipped", {
+                    direction: "internal", targetJid: sanitizeJid(rawJid), error: err?.message
+                });
+                continue;
+            }
             const cachedAt = this.#ensuredSignalSessions.get(signalId);
             if (!refresh && cachedAt && Date.now() - cachedAt < SESSION_CACHE_TTL_MS)
                 continue;
             if (!refresh) {
-                const validation = await this.#sock.signalRepository.validateSession(jid);
+                let validation;
+                try {
+                    validation = await this.#sock.signalRepository.validateSession(jid);
+                } catch (err) {
+                    this.#diag("warn", "signal_session_validate_failed", {
+                        direction: "internal", targetJid: sanitizeJid(jid), error: err?.message
+                    });
+                    continue;
+                }
                 if (validation.exists) {
                     this.#ensuredSignalSessions.set(signalId, Date.now());
                     continue;
@@ -1220,7 +1255,9 @@ export class SignalingBridge {
         });
         await parseAndInjectE2ESessions(sessionNode, this.#sock.signalRepository);
         for (const jid of missing) {
-            this.#ensuredSignalSessions.set(this.#sock.signalRepository.jidToSignalProtocolAddress(jid), Date.now());
+            try {
+                this.#ensuredSignalSessions.set(this.#sock.signalRepository.jidToSignalProtocolAddress(jid), Date.now());
+            } catch { }
         }
     };
     #appendDeviceIdentity = (voipNode) => {
@@ -1239,12 +1276,26 @@ export class SignalingBridge {
         setNodeChildren(voipNode, children);
     };
     // ─── private — JID utilities ──────────────────────────────────────────────
+    // Device 99 is the hosted device: Baileys' signal layer only accepts
+    // it as user:99@hosted (PN) or user:99@hosted.lid (LID) and throws
+    // for :99@s.whatsapp.net / :99@lid. The WASM emits the latter form in
+    // offer destinations, so normalize everywhere a device JID is built.
+    #normalizeDeviceJid = (jid) => {
+        const { jidDecode } = this.#baileys;
+        const decoded = jidDecode(String(jid ?? ""));
+        if (!decoded?.user || decoded.device !== 99)
+            return jid;
+        if (decoded.server === "hosted" || decoded.server === "hosted.lid")
+            return jid;
+        const server = decoded.server === "lid" ? "hosted.lid" : "hosted";
+        return `${decoded.user}:99@${server}`;
+    };
     #toBareJid = (jid) => {
         const { jidDecode, jidEncode } = this.#baileys;
         const decoded = jidDecode(jid);
         if (!decoded?.user)
             return jid;
-        const server = jid.endsWith("@lid") ? "lid" : "s.whatsapp.net";
+        const server = (jid.endsWith("@lid") || jid.endsWith("@hosted.lid")) ? "lid" : "s.whatsapp.net";
         return jidEncode(decoded.user, server);
     };
     #toCallDeviceJid = (jid) => {
@@ -1252,8 +1303,10 @@ export class SignalingBridge {
         const decoded = jidDecode(jid);
         if (!decoded?.user)
             return jid;
-        const server = jid.endsWith("@lid") ? "lid" : "s.whatsapp.net";
         const device = decoded.device ?? 0;
+        if (device === 99)
+            return this.#normalizeDeviceJid(jid);
+        const server = (jid.endsWith("@lid") || jid.endsWith("@hosted.lid")) ? "lid" : "s.whatsapp.net";
         return `${decoded.user}:${device}@${server}`;
     };
     #toPrimaryDeviceJid = (jid) => {
@@ -1264,7 +1317,7 @@ export class SignalingBridge {
         const device = decoded.device;
         if (device == null || device === 0)
             return undefined;
-        const server = jid.endsWith("@lid") ? "lid" : "s.whatsapp.net";
+        const server = (jid.endsWith("@lid") || jid.endsWith("@hosted.lid")) ? "lid" : "s.whatsapp.net";
         return jidEncode(decoded.user, server);
     };
     #hasConcreteDevice = (jid) => {
@@ -1319,10 +1372,10 @@ export class SignalingBridge {
                 result.add(jid);
                 continue;
             }
-            const server = jid.endsWith("@lid") ? "lid" : "s.whatsapp.net";
+            const server = (jid.endsWith("@lid") || jid.endsWith("@hosted.lid")) ? "lid" : "s.whatsapp.net";
             result.add(jidEncode(decoded.user, server));
             if (decoded.device != null && decoded.device > 0) {
-                result.add(`${decoded.user}:${decoded.device}@${server}`);
+                result.add(this.#normalizeDeviceJid(`${decoded.user}:${decoded.device}@${server}`));
             }
         }
         return [...result].slice(0, 5);

@@ -55,6 +55,13 @@ const computeHmacSha256 = (data, key) => {
     return new Uint8Array(result.buffer, result.byteOffset, result.byteLength);
 };
 
+// Device 99 is the hosted device; signal layer requires @hosted/@hosted.lid.
+const normalizeHostedDeviceJid = (jid) => {
+    const m = String(jid ?? "").match(/^([^:@]+):99@(.+)$/);
+    if (!m) return jid;
+    if (m[2] === "hosted" || m[2] === "hosted.lid") return jid;
+    return `${m[1]}:99@${m[2] === "lid" ? "hosted.lid" : "hosted"}`;
+};
 const toBareJid = (jid) => {
     if (!jid) return "";
     const [user, serverPart] = jid.split("@");
@@ -1440,9 +1447,17 @@ export class CallManager extends EventEmitter {
 
         // Pre-synchronize Signal sessions with WhatsApp server if needed
         if (this.sock?.assertSessions) {
-            try {
-                await this.sock.assertSessions([...new Set(encryptionTargets)], false);
-            } catch { }
+            // Per-target: one invalid device JID (e.g. :99@s.whatsapp.net,
+            // the hosted device) must not fail session setup for the rest.
+            for (const t of [...new Set(encryptionTargets)]) {
+                try {
+                    await this.sock.assertSessions([normalizeHostedDeviceJid(t)], false);
+                } catch (err) {
+                    this.#diag("warn", "accept_assert_session_target_skipped", {
+                        direction: "internal", callId, target: sanitizeJid(t), error: err?.message
+                    });
+                }
+            }
         } else if (this.signaling?.ensureSessionsForPeers) {
             try {
                 await this.signaling.ensureSessionsForPeers([...new Set(encryptionTargets)]);
@@ -1452,7 +1467,7 @@ export class CallManager extends EventEmitter {
         if (effectiveKey && this.signaling?.encryptCallKey) {
             for (const t of [...new Set(encryptionTargets)]) {
                 try {
-                    const encrypted = await this.signaling.encryptCallKey(t, effectiveKey, 0);
+                    const encrypted = await this.signaling.encryptCallKey(normalizeHostedDeviceJid(t), effectiveKey, 0);
                     if (encrypted?.encNode) {
                         encNode = encrypted.encNode;
                         shouldIncludeDeviceIdentity = encrypted.shouldIncludeDeviceIdentity;
