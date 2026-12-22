@@ -216,12 +216,16 @@ export class VideoFeeder {
     stop = () => {
         this.#running = false;
         if (this.#proc) {
-            try {
-                this.#proc.kill("SIGKILL");
-            }
-            catch { }
-            defaultResourceManager.unregisterFfmpegProcess();
-            this.#proc = null;
+            const proc = this.#proc;
+            // Keep the reference until "close" so the child is reaped (no zombie);
+            // SIGTERM first, escalate to SIGKILL.
+            try { proc.stdout?.destroy(); } catch { }
+            try { proc.kill("SIGTERM"); } catch { }
+            const killTimer = setTimeout(() => {
+                try { proc.kill("SIGKILL"); } catch { }
+            }, 1500);
+            killTimer.unref?.();
+            proc.once("close", () => clearTimeout(killTimer));
         }
         this.#pending = Buffer.alloc(0);
     };

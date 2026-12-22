@@ -13,7 +13,7 @@ import { CallDirection, CallMediaType, CallState } from "./types.mjs";
 import { CallSession } from "./call-session.mjs";
 import { WasmEngine } from "./wasm-engine.mjs";
 import { RelayRtcTransport } from "./relay-transport.mjs";
-import { VoipResourceManager } from "./resource-manager.mjs";
+import { VoipResourceManager, defaultResourceManager } from "./resource-manager.mjs";
 import { voipDiagnostics, sanitizeJid, summarizeNode } from "./diagnostics.mjs";
 
 const loadBaileys = async () => {
@@ -1159,10 +1159,33 @@ export class CallManager extends EventEmitter {
         try { session.stopAudio(); } catch { }
         try { session.stopVideo(); } catch { }
         try { session.relay?.closeAll(); } catch { }
+        this.#logResourceSnapshot(callId, "call_cleanup_resources");
 
         setTimeout(() => {
+            try { session.stopAudio(); } catch { }
+            try { session.stopVideo(); } catch { }
             try { session.engine?.destroy(); } catch { }
+            session.engine = null;
+            session.relay = null;
         }, 500).unref?.();
+        setTimeout(() => this.#logResourceSnapshot(callId, "call_cleanup_resources_10s"), 10_000).unref?.();
+    };
+
+    #logResourceSnapshot = (callId, event) => {
+        try {
+            const mem = process.memoryUsage();
+            this.#diag("info", event, {
+                direction: "internal",
+                callId,
+                rssMb: Math.round(mem.rss / 1048576),
+                heapUsedMb: Math.round(mem.heapUsed / 1048576),
+                externalMb: Math.round(mem.external / 1048576),
+                activeHandles: process._getActiveHandles?.().length ?? -1,
+                activeRequests: process._getActiveRequests?.().length ?? -1,
+                ffmpegCount: defaultResourceManager.ffmpegProcessCount,
+                activeCalls: this.calls.size,
+            });
+        } catch { }
     };
 
     /**

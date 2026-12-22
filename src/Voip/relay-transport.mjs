@@ -266,6 +266,7 @@ export class RelayRtcTransport {
     maxBufferedPackets;
     #relayInfoById = new Map();
     #connections = new Map();
+    #closed = false;
     // Stanza-supplied ICE credentials (from <relay> ack/offer parsing).
     // WASM event-156 relay lists omit auth tokens and may use a different
     // port for the same relay IP, so exact ip:port merging misses; keep a
@@ -299,7 +300,7 @@ export class RelayRtcTransport {
         return null;
     };
     updateRelayList = (update) => {
-        if (!update || typeof update !== "object") return;
+        if (this.#closed || !update || typeof update !== "object") return;
         // Tolerate camelCase variants of the WASM relay-list JSON fields.
         update = {
             ...update,
@@ -477,7 +478,7 @@ export class RelayRtcTransport {
         }
     };
     connectRelays = (endpoints) => {
-        if (!Array.isArray(endpoints) || endpoints.length === 0) return;
+        if (this.#closed || !Array.isArray(endpoints) || endpoints.length === 0) return;
         voipDiagnostics.log({
             level: "info",
             component: "RelayTransport",
@@ -612,6 +613,7 @@ export class RelayRtcTransport {
         void this.#ensureConnection(info);
     };
     send = (packet, ip, port) => {
+        if (this.#closed) return 0;
         const requestedId = getConnectionIdentifier(ip, port);
         const preferredPort = (USE_ORIGINAL_RELAY_PORTS && port < 10000) ? port : TRUE_WEB_CLIENT_RELAY_PORT;
         const candidateIds = [
@@ -665,6 +667,9 @@ export class RelayRtcTransport {
         return { ...this.#totals, openConnections };
     };
     closeAll = async () => {
+        // Terminal: late WASM sendDataToRelay / relay-list updates after call
+        // end must not reopen UDP sockets or data channels.
+        this.#closed = true;
         for (const connection of this.#connections.values()) {
             if (connection.stats.sentPackets || connection.stats.receivedPackets) {
                 voipDiagnostics.log({
@@ -687,6 +692,10 @@ export class RelayRtcTransport {
         }
         for (const id of [...this.#connections.keys()])
             this.#closeConnection(id);
+        this.#relayInfoById.clear();
+        this.#credByIp.clear();
+        this.#credById.clear();
+        this.#credList = [];
     };
     // ─── private ──────────────────────────────────────────────────────────────
     #getOrCreateConnection = (info) => {

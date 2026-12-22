@@ -95,7 +95,6 @@ export class AudioFeeder {
             this.#proc = spawn("ffmpeg", [
                 "-hide_banner",
                 "-loglevel", "error",
-                "-thread_queue_size", "512",
                 ...inputArgs,
                 "-f", "f32le",
                 "-ac", String(this.channels),
@@ -130,11 +129,12 @@ export class AudioFeeder {
 
         this.#proc.on("error", () => {});
 
-        this.#proc.on("exit", () => {
-            if (this.#proc) {
+        const proc = this.#proc;
+        proc.on("close", () => {
+            if (this.#proc === proc) {
+                this.#proc = null;
                 defaultResourceManager.unregisterFfmpegProcess();
             }
-            this.#proc = null;
         });
 
         this.#nextEmitAtMs = 0;
@@ -145,17 +145,22 @@ export class AudioFeeder {
     };
 
     stop = () => {
+        this.#finished = true;
         if (this.#emitTimer) {
             clearTimeout(this.#emitTimer);
             this.#emitTimer = null;
         }
         if (this.#proc) {
-            try {
-                this.#proc.kill("SIGTERM");
-            }
-            catch { }
-            defaultResourceManager.unregisterFfmpegProcess();
-            this.#proc = null;
+            const proc = this.#proc;
+            // Keep the reference until "close" so the child is reaped (no zombie);
+            // escalate to SIGKILL if SIGTERM is ignored.
+            try { proc.stdout?.destroy(); } catch { }
+            try { proc.kill("SIGTERM"); } catch { }
+            const killTimer = setTimeout(() => {
+                try { proc.kill("SIGKILL"); } catch { }
+            }, 1500);
+            killTimer.unref?.();
+            proc.once("close", () => clearTimeout(killTimer));
         }
         this.#pending = Buffer.alloc(0);
         this.#queue = [];
@@ -167,13 +172,13 @@ export class AudioFeeder {
             return ["-f", "lavfi", "-i", `aevalsrc=0:d=3600:s=${this.sampleRate}`];
         }
         if (this.source.startsWith("lavfi:")) {
-            return ["-f", "lavfi", "-i", this.source.slice("lavfi:".length)];
+            return ["-f", "lavfi", "-re", "-i", this.source.slice("lavfi:".length)];
         }
         const fileArgs = [];
         if (this.repeat) {
             fileArgs.push("-stream_loop", "-1");
         }
-        fileArgs.push("-i", this.source);
+        fileArgs.push("-re", "-i", this.source);
         return fileArgs;
     };
 
