@@ -831,7 +831,13 @@ export class SignalingBridge {
                 this.#diag("debug", "wasm_engine_message_dispatched", {
                     direction: "internal",
                     callId: callIdForRouting,
-                    tag: usableNode.tag
+                    tag: usableNode.tag,
+                    childTags: getNodeChildren(usableNode).map((c) => c.tag).join(","),
+                    payloadLen: b64.length,
+                    platform,
+                    appVersion,
+                    epochId: String(epochId),
+                    timestamp: String(timestamp)
                 });
                 targetVoip.handleSignalingMessage({
                     payload: b64,

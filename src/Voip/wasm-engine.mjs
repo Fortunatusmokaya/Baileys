@@ -661,8 +661,27 @@ export class WasmEngine {
                 event: "handle_signaling_message_error",
                 direction: "internal",
                 error: err,
-                data: { peerJid }
+                data: { peerJid, attempt: msg._attempt ?? 0 }
             });
+            // Accept handling intermittently traps with "memory access out of
+            // bounds" and the call then never reaches Active. One delayed
+            // retry: if the first attempt partially progressed the stack, the
+            // retry is a no-op/duplicate; if it trapped before applying, the
+            // retry gives the stack a second chance to go Active.
+            if (!msg._attempt && String(err?.message || err).includes("memory access out of bounds")) {
+                setTimeout(() => {
+                    if (!this.#initialized || !this.#instance)
+                        return;
+                    voipDiagnostics.log({
+                        level: "info",
+                        component: "WasmEngine",
+                        event: "handle_signaling_message_retry",
+                        direction: "internal",
+                        data: { peerJid }
+                    });
+                    this.handleSignalingMessage({ ...msg, _attempt: 1 });
+                }, 300);
+            }
         }
         finally {
             tcTokenList?.delete?.();

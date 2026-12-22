@@ -226,8 +226,18 @@ const classifyRelayPacket = (packet) => {
     const stunType = ((first & 0x3f) << 8) | second;
     if (stunType === 0x0001)
         return "stun_bind";
+    if (stunType === 0x0101)
+        return "stun_bind_success";
+    if (stunType === 0x0111)
+        return "stun_bind_error";
     if (stunType === 0x0003)
         return "stun_alloc";
+    if (stunType === 0x0103)
+        return "stun_alloc_success";
+    if (stunType === 0x0113)
+        return "stun_alloc_error";
+    if (stunType === 0x0011 || stunType === 0x0013)
+        return "stun_indication";
     return "stun_unknown";
 };
 const appendRelayPacketLog = (direction, connection, packet) => {
@@ -655,6 +665,26 @@ export class RelayRtcTransport {
         return { ...this.#totals, openConnections };
     };
     closeAll = async () => {
+        for (const connection of this.#connections.values()) {
+            if (connection.stats.sentPackets || connection.stats.receivedPackets) {
+                voipDiagnostics.log({
+                    level: "info",
+                    component: "RelayTransport",
+                    event: "relay_packet_summary",
+                    direction: "internal",
+                    callId: this.callId,
+                    data: {
+                        id: connection.info.id,
+                        sent: connection.stats.sentPackets,
+                        received: connection.stats.receivedPackets,
+                        sentBytes: connection.stats.sentBytes,
+                        receivedBytes: connection.stats.receivedBytes,
+                        txKinds: connection.txKinds || {},
+                        rxKinds: connection.rxKinds || {}
+                    }
+                });
+            }
+        }
         for (const id of [...this.#connections.keys()])
             this.#closeConnection(id);
     };
@@ -673,7 +703,7 @@ export class RelayRtcTransport {
             connectPromise: null, connectionTimeout: null, iceStatsInterval: null,
             lastIceRttMs: null, hasReceivedFirstPacket: false,
             hasNonStunPacketSent: false, sentMedia: false, lastRxPacketTime: 0,
-            isReconnecting: false, stats: createEmptyStats(),
+            isReconnecting: false, stats: createEmptyStats(), rxKinds: {}, txKinds: {},
         };
         this.#connections.set(info.id, created);
         defaultResourceManager.registerRelayConnection();
@@ -699,7 +729,7 @@ export class RelayRtcTransport {
             iceStatsInterval: null, lastIceRttMs: null,
             hasReceivedFirstPacket: false, hasNonStunPacketSent: false,
             sentMedia: false, lastRxPacketTime: 0, isReconnecting: false,
-            stats: createEmptyStats(),
+            stats: createEmptyStats(), rxKinds: {}, txKinds: {},
         };
         this.#connections.set(id, created);
         defaultResourceManager.registerRelayConnection();
@@ -971,6 +1001,19 @@ export class RelayRtcTransport {
         const packet = toUint8Array(raw);
         if (!packet)
             return;
+        const rxKind = classifyRelayPacket(packet);
+        connection.rxKinds = connection.rxKinds || {};
+        connection.rxKinds[rxKind] = (connection.rxKinds[rxKind] || 0) + 1;
+        if (rxKind === "non_stun" && connection.rxKinds.non_stun === 1) {
+            voipDiagnostics.log({
+                level: "info",
+                component: "RelayTransport",
+                event: "relay_first_media_rx",
+                direction: "incoming",
+                callId: this.callId,
+                data: { id: connection.info.id, size: packet.byteLength }
+            });
+        }
         connection.stats.receivedPackets += 1;
         connection.stats.receivedBytes += packet.byteLength;
         connection.hasReceivedFirstPacket = true;
@@ -1002,7 +1045,10 @@ export class RelayRtcTransport {
             else {
                 connection.dataChannel?.send(packet);
             }
-            if (classifyRelayPacket(packet) === "non_stun") {
+            const txKind = classifyRelayPacket(packet);
+            connection.txKinds = connection.txKinds || {};
+            connection.txKinds[txKind] = (connection.txKinds[txKind] || 0) + 1;
+            if (txKind === "non_stun") {
                 connection.hasNonStunPacketSent = true;
                 connection.sentMedia = true;
             }
