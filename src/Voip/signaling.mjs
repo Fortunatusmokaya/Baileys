@@ -70,6 +70,7 @@ export class SignalingBridge {
     #signalingErrorListener = null;
     #incomingOfferListener = null;
     #relayNodeListener = null;
+    #preacceptAtByCall = new Map();
     constructor(config) {
         this.#sock = config.sock;
         this.#logger = config.logger || config.sock?.logger || null;
@@ -236,7 +237,9 @@ export class SignalingBridge {
         catch { }
         return this.#getTcToken(userJid);
     };
-    ensureTcToken = async (...jids) => {
+    ensureTcToken = async (...args) => {
+        const opts = (args.length && typeof args[args.length-1] === 'object' && !Array.isArray(args[args.length-1])) ? args.pop() : {};
+        const jids = args;
         const uniqueJids = [
             ...new Set(jids.map((j) => this.#toBareJid(String(j ?? "").trim())).filter(Boolean)),
         ];
@@ -244,6 +247,14 @@ export class SignalingBridge {
             const cached = await this.#getTcToken(jid);
             if (cached?.length)
                 return cached;
+        }
+        if (opts.cacheOnly) {
+            // Never block the serialized incoming-signaling queue on a TC
+            // token fetch: a slow privacy-token request delayed preaccept/
+            // accept dispatch by ~4s, so accept reached the WASM before
+            // relay allocation finished and trapped. Warm cache in background.
+            for (const jid of uniqueJids) void this.requestTcToken(jid).catch(() => {});
+            return undefined;
         }
         for (const jid of uniqueJids) {
             const fetched = await Promise.race([
@@ -759,7 +770,7 @@ export class SignalingBridge {
 
         const b64 = Buffer.from(encodeBinaryNode(usableNode)).toString("base64");
 
-        const tcToken = await this.ensureTcToken(routedPeerJid, callbackPeerJid);
+        const tcToken = await this.ensureTcToken(routedPeerJid, callbackPeerJid, isOffer ? {} : { cacheOnly: true });
         this.#diag("debug", "tc_token_evaluated", {
             direction: "internal",
             callId: callIdForRouting,
@@ -769,6 +780,25 @@ export class SignalingBridge {
 
         if (!isOffer) {
             this.#emitRelayNode(node, callIdForRouting, `incoming:${usableNode.tag}`);
+        }
+        if (usableNode.tag === "preaccept" && callIdForRouting) {
+            this.#preacceptAtByCall.set(callIdForRouting, Date.now());
+        }
+        if (usableNode.tag === "accept" && callIdForRouting) {
+            // Accept reaching the WASM before relay allocation/relaylatency
+            // completes traps (memory OOB) and strands the call at
+            // AcceptReceived (5) with no media. The one successful call had
+            // ~2.9s between preaccept and accept; hold accept dispatch
+            // (inside the serialized queue, so transport stays behind it)
+            // until that much time has passed since preaccept.
+            const holdMs = Number(process.env.CALL_ACCEPT_HOLD_MS ?? 2500);
+            const preacceptAt = this.#preacceptAtByCall.get(callIdForRouting);
+            const waitMs = preacceptAt ? Math.max(0, holdMs - (Date.now() - preacceptAt)) : Math.min(holdMs, 1000);
+            if (waitMs > 0) {
+                this.#diag("info", "accept_dispatch_held", { direction: "internal", callId: callIdForRouting, waitMs });
+                await new Promise((r) => setTimeout(r, waitMs));
+            }
+            this.#preacceptAtByCall.delete(callIdForRouting);
         }
         const targetVoip = this.#getEngineForCall(callIdForRouting) || voip;
         const offerSignalingMsg = isOffer ? {
@@ -902,7 +932,7 @@ export class SignalingBridge {
         const routedPeerJid = this.#preferOrderedRouteJid(storedPeerJid, callbackPeerJid);
         if (callIdForRouting && routedPeerJid)
             this.#incomingCallPeerById.set(callIdForRouting, routedPeerJid);
-        const tcToken = await this.ensureTcToken(routedPeerJid, callbackPeerJid);
+        const tcToken = await this.ensureTcToken(routedPeerJid, callbackPeerJid, { cacheOnly: true });
 
         this.#diag("info", "incoming_receipt_received", {
             direction: "incoming",

@@ -668,7 +668,7 @@ export class WasmEngine {
             // retry: if the first attempt partially progressed the stack, the
             // retry is a no-op/duplicate; if it trapped before applying, the
             // retry gives the stack a second chance to go Active.
-            if (!msg._attempt && String(err?.message || err).includes("memory access out of bounds")) {
+            if ((msg._attempt ?? 0) < 3 && String(err?.message || err).includes("memory access out of bounds")) {
                 setTimeout(() => {
                     if (!this.#initialized || !this.#instance)
                         return;
@@ -679,8 +679,8 @@ export class WasmEngine {
                         direction: "internal",
                         data: { peerJid }
                     });
-                    this.handleSignalingMessage({ ...msg, _attempt: 1 });
-                }, 300);
+                    this.handleSignalingMessage({ ...msg, _attempt: (msg._attempt ?? 0) + 1 });
+                }, 300 * ((msg._attempt ?? 0) + 1));
             }
         }
         finally {

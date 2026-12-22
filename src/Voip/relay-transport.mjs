@@ -679,8 +679,8 @@ export class RelayRtcTransport {
                         received: connection.stats.receivedPackets,
                         sentBytes: connection.stats.sentBytes,
                         receivedBytes: connection.stats.receivedBytes,
-                        txKinds: connection.txKinds || {},
-                        rxKinds: connection.rxKinds || {}
+                        txKinds: JSON.stringify(connection.txKinds || {}),
+                        rxKinds: JSON.stringify(connection.rxKinds || {})
                     }
                 });
             }
