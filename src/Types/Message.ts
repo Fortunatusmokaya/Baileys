@@ -229,6 +229,47 @@ export type WASendableProduct = Omit<proto.Message.ProductMessage.IProductSnapsh
 	productImage: WAMediaUpload
 }
 
+/** One sticker of a {@link StickerPackOptions} */
+export type StickerPackSticker = {
+	/** WebP image, at most 1 MB. Other image formats are converted when `sharp` is installed. */
+	data: WAMediaUpload
+	/** Emojis the sticker stands for; the pack can carry at most 180 in total. */
+	emojis?: string[]
+	/** What the sticker shows, for screen readers. */
+	accessibilityLabel?: string
+}
+
+/**
+ * A sticker pack, sent as a `stickerPackMessage` that recipients can open and save.
+ * Ported from WhiskeySockets/Baileys upstream (v7.2.4+).
+ *
+ * @example
+ * ```ts
+ * await sock.sendMessage(jid, {
+ * 	stickerPack: {
+ * 		name: 'Cats',
+ * 		publisher: 'Me',
+ * 		cover: { url: './cover.png' },
+ * 		stickers: [{ data: { url: './cat-1.webp' }, emojis: ['😺'] }]
+ * 	}
+ * })
+ * ```
+ */
+export type StickerPackOptions = {
+	/** The pack's name. */
+	name: string
+	/** Who made the pack. */
+	publisher: string
+	/** Tray icon of the pack; needs `sharp` or `jimp` unless it is already a PNG. */
+	cover: WAMediaUpload
+	/** 1 to 60 stickers. */
+	stickers: StickerPackSticker[]
+	/** The pack's description. */
+	description?: string
+	/** Letters, digits, `.`, `_` and `-`; a random ID is used when not set. */
+	packId?: string
+}
+
 export type AnyRegularMessageContent = (
 	| ({
 			text: string
@@ -237,6 +278,7 @@ export type AnyRegularMessageContent = (
 			Contextable &
 			Editable)
 	| AnyMediaMessageContent
+	| { stickerPack: StickerPackOptions }
 	| { event: EventMessageOptions }
 	| ({
 			poll: PollMessageOptions
