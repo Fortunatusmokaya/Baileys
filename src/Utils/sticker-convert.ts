@@ -155,6 +155,7 @@ export const makeStickerWebp = async (
 		}
 	}
 
+	// @ts-ignore - sharp is an optional peer dependency
 	const sharp = await import('sharp').then(
 		mod => (mod as any).default ?? mod,
 		() => {
